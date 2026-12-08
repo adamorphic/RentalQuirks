@@ -1563,8 +1563,15 @@ const NOW = new Date(2026, 2, 5, 13, 30).getTime(); // crosses a month boundary 
   ZQ.attachZeroQtyFilter(kitGrid);
   check('other forms and grids are left alone', [poGrid.toolbar.kids.length, kitGrid.toolbar.kids.length], [0, 0]);
   const allPagesSrc = fs.readFileSync('js/rq_all_pages.js', 'utf8');
-  check('it is attached wherever form grids get set up',
-        (allPagesSrc.match(/apply_table_click_overrides\(table\);\s*attachZeroQtyFilter\(table\);/g) || []).length, 2);
+  check('every form grid goes through the shared set-up',
+        (allPagesSrc.match(/for \(const table of tables\) setUpFormGrid\(table\);/g) || []).length, 2);
+  const setUpCalls = [];
+  const SU2 = new Function('attachZeroQtyFilter', 'apply_table_click_overrides', 'RQ',
+    extractFn('js/rq_all_pages.js', 'setUpFormGrid') + '; return setUpFormGrid;')(
+    (t) => setUpCalls.push('zero:' + t), (t) => { setUpCalls.push('click:' + t); throw new TypeError('no header row'); }, {});
+  SU2('g1'); SU2('g2');
+  check('a grid the older tweaks choke on no longer blocks the toggle (or the next grid)',
+        setUpCalls, ['zero:g1', 'click:g1', 'zero:g2', 'click:g2']);
 
   // -- Hover cards -------------------------------------------------------------
   // The real hover code and attachExpandButton, against a fake DOM and a short delay.

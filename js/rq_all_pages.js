@@ -62,25 +62,29 @@
         if (!sub_tabs || sub_tabs.childElementCount == 0) {
             //Some forms don't have sub_tabs; there is only one page. Example: many of the RW Utilities.
             let tables = form_tab.querySelectorAll('[data-control="FwBrowse"]');
-            for (const table of tables) {
-                apply_table_click_overrides(table);
-                attachZeroQtyFilter(table);
-            }
+            for (const table of tables) setUpFormGrid(table);
         }
         else {
             on_class_added('tabGridsLoaded', sub_tabs, (tab) => {
                 let tabpageid = tab.dataset.tabpageid;
                 let tabpage = form_tab.querySelector('#' + tabpageid);
                 let tables = tabpage.querySelectorAll('[data-control="FwBrowse"]');
-                for (const table of tables) {
-                    apply_table_click_overrides(table);
-                    attachZeroQtyFilter(table);
-                }
+                for (const table of tables) setUpFormGrid(table);
             });
             // The first active tab doesn't get tabGridsLoaded until you move away and back to it,
             // which doesn't make sense and is probably a harmless bug. I'm fixing it here
             // as an easy way to trigger on_class_added for the tables on the first tab.
             sub_tabs.querySelector('.tab.active').classList.add('tabGridsLoaded');
+        }
+    }
+
+    // Each grid tweak runs on its own: apply_table_click_overrides throws on a
+    // grid without a header row, which used to abort the loop for every grid
+    // after it on that sub-tab (and anything else attached in the same pass).
+    function setUpFormGrid(table) {
+        for (const setUp of [attachZeroQtyFilter, apply_table_click_overrides]) {
+            try { setUp(table); }
+            catch (e) { RQ.debug && console.warn('[RQ] grid set-up failed', setUp.name, table, e); }
         }
     }
 
