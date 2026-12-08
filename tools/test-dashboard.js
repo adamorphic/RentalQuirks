@@ -1366,6 +1366,8 @@ const NOW = new Date(2026, 2, 5, 13, 30).getTime(); // crosses a month boundary 
     storageProxy({ 'rq-cache-section-x': JSON.stringify({ v: 'new', fetchedAt: 2 }) }));
   check('and reads take whichever copy is newer', tabFull2.getCachedSection('x').v, 'new');
 
+  check('the refresh-all click spins only its icon, not the highlighted button',
+        /refreshAllIcon\.classList\.add\('rq-spin'\)/.test(dashSrc15) && !/refreshAllBtn\.classList\.add\('rq-spin'\)/.test(dashSrc15), true);
   check('other tabs are listened to', /window\.addEventListener\('storage', onSharedCacheChange\);/.test(dashSrc15), true);
   check('the card cache no longer lives in sessionStorage alone',
         /sessionStorage\.setItem\(SECTION_SS_PREFIX/.test(dashSrc15), false);

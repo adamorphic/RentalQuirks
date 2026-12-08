@@ -1637,22 +1637,27 @@
     expandBtn.addEventListener('mouseleave', () => { expandBtn.style.color = '#888'; expandBtn.style.background = ''; });
     expandBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleDashboardExpanded(); });
 
-    const refreshAllBtn = el('i', `
-      cursor: pointer; color: #888; font-size: 18px; line-height: 1;
+    // The hover square is the wrapper; only the glyph inside it spins on click
+    // (spinning the whole button turned the highlighted square with it).
+    const refreshAllBtn = el('span', `
+      cursor: pointer; color: #888; line-height: 1;
       padding: 4px 6px; border-radius: 4px;
+      display: inline-flex; align-items: center; justify-content: center;
       transition: color 0.15s, background 0.15s;
     `);
-    refreshAllBtn.className = 'material-icons';
-    refreshAllBtn.textContent = 'refresh';
+    const refreshAllIcon = el('i', 'font-size: 18px; line-height: 1; color: inherit; display: block;');
+    refreshAllIcon.className = 'material-icons';
+    refreshAllIcon.textContent = 'refresh';
+    refreshAllBtn.appendChild(refreshAllIcon);
     refreshAllBtn.title = 'Refresh all cards';
     refreshAllBtn.addEventListener('mouseenter', () => { refreshAllBtn.style.color = '#fff'; refreshAllBtn.style.background = '#333'; });
     refreshAllBtn.addEventListener('mouseleave', () => { refreshAllBtn.style.color = '#888'; refreshAllBtn.style.background = ''; });
     refreshAllBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       // A brief spin, so the click visibly registered even when nothing changes.
-      refreshAllBtn.classList.remove('rq-spin');
-      void refreshAllBtn.offsetWidth;
-      refreshAllBtn.classList.add('rq-spin');
+      refreshAllIcon.classList.remove('rq-spin');
+      void refreshAllIcon.offsetWidth;
+      refreshAllIcon.classList.add('rq-spin');
       refreshAllCards();
     });
 
