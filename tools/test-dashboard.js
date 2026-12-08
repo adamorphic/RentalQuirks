@@ -1489,8 +1489,8 @@ const NOW = new Date(2026, 2, 5, 13, 30).getTime(); // crosses a month boundary 
   check('and rebinds when RentalWorks replaces the bar', /RQ\.onTabBar\(tabBar => \{\s*tabBarObserver\?\.disconnect\(\);/.test(qnSrc), true);
   check('a loading form no longer blocks the whole save', /const anyLoading/.test(qnSrc), false);
 
-  // -- "Hide 0 qty" on order item grids ------------------------------------------
-  console.log('hide 0 qty:');
+  // -- "Only 0 qty" on order item grids ------------------------------------------
+  console.log('only 0 qty:');
   const cls = () => { const s = new Set(); return { s, add: (c) => s.add(c), remove: (c) => s.delete(c), contains: (c) => s.has(c),
     toggle: (c, on) => { (on ?? !s.has(c)) ? s.add(c) : s.delete(c); return s.has(c); } }; };
   const mkQtyRow = (qty, editing = false) => {
@@ -1508,9 +1508,8 @@ const NOW = new Date(2026, 2, 5, 13, 30).getTime(); // crosses a month boundary 
     },
     querySelectorAll: () => zqDoc.grids };
   const ZQ = new Function('localStorage', 'document', 'MutationObserver', 'requestAnimationFrame',
-    "const ZERO_QTY_KEY = 'rq-hide-zero-qty';" +
     "const ZERO_QTY_FORMS = '[data-controller=\"OrderController\"], [data-controller=\"QuoteController\"]';" +
-    ['hideZeroQtyOn', 'markZeroQtyRows', 'attachZeroQtyFilter'].map(n => extractFn('js/rq_all_pages.js', n)).join('\n') +
+    ['markZeroQtyRows', 'attachZeroQtyFilter'].map(n => extractFn('js/rq_all_pages.js', n)).join('\n') +
     '; return { markZeroQtyRows, attachZeroQtyFilter };')(
     zqStore, zqDoc,
     function (cb) { zqObserverCb = cb; this.observe = () => {}; }, (f) => f());
@@ -1526,19 +1525,19 @@ const NOW = new Date(2026, 2, 5, 13, 30).getTime(); // crosses a month boundary 
   const zrows = [mkQtyRow('2'), mkQtyRow('0'), mkQtyRow(''), mkQtyRow(null), mkQtyRow('0', true), mkQtyRow('1,000'), mkQtyRow('0.00'), mkQtyRow('0.5')];
   const zgrid = mkGrid(zrows);
   check('counts only lines whose quantity is exactly 0', ZQ.markZeroQtyRows(zgrid), 2);
-  check('blank, missing, editing and non-zero quantities are never marked',
+  check('blank, missing, editing and non-zero quantities are not zero',
         zrows.map(r => r.classList.contains('rq-zero-qty')), [false, true, false, false, false, false, true, false]);
+  check('a row being edited is flagged so it never vanishes mid-edit',
+        zrows.map(r => r.classList.contains('rq-qty-editing')), [false, false, false, false, true, false, false, false]);
 
   ZQ.attachZeroQtyFilter(zgrid);
-  zqDoc.grids = [zgrid];
   const zbtn = zgrid.toolbar.kids[0];
-  check('a toggle is added to the order item grid toolbar', zbtn?.dataset.type, 'hideZeroQty');
-  check('off by default: nothing hidden', zgrid.classList.contains('rq-hide-zero-qty'), false);
-  check('and it says how many it would hide', zbtn.title, 'Click to hide lines with 0 quantity (2 here)');
+  check('a toggle is added to the order item grid toolbar', zbtn?.dataset.type, 'onlyZeroQty');
+  check('off by default: every line shows', zgrid.classList.contains('rq-only-zero-qty'), false);
+  check('it says how many 0-qty lines there are', [zbtn.lastChild.textContent, zbtn.title], ['2', 'Click to show only the 2 lines with 0 quantity']);
   zbtn.handlers.click({ stopPropagation() {} });
-  check('clicking hides the 0-qty lines', zgrid.classList.contains('rq-hide-zero-qty'), true);
-  check('and shows the count', zbtn.lastChild.textContent, '2');
-  check('the choice is remembered', zqStore.getItem('rq-hide-zero-qty'), '1');
+  check('clicking shows only the 0-qty lines', zgrid.classList.contains('rq-only-zero-qty'), true);
+  check('and says so', zbtn.title, 'Showing only the 2 lines with 0 quantity - click to show all lines');
   zgrid.rows = [mkQtyRow('3'), mkQtyRow('0')];
   zqObserverCb([{ target: {} }]);
   check('redrawn rows are re-marked', [zgrid.rows[1].classList.contains('rq-zero-qty'), zbtn.lastChild.textContent], [true, '1']);
@@ -1546,17 +1545,20 @@ const NOW = new Date(2026, 2, 5, 13, 30).getTime(); // crosses a month boundary 
   zgrid.rows = [mkQtyRow('0'), mkQtyRow('0'), mkQtyRow('0')]; // a pass now would change the title
   zqObserverCb([{ target: zbtn.lastChild }]);
   check('its own count updates do not trigger another pass', zbtn.title, titleBefore);
+  zbtn.handlers.click({ stopPropagation() {} });
+  check('clicking again shows every line', zgrid.classList.contains('rq-only-zero-qty'), false);
 
-  const zgrid2 = mkGrid([mkQtyRow('0')]);
+  const zgrid2 = mkGrid([mkQtyRow('5')]);
   ZQ.attachZeroQtyFilter(zgrid2);
-  check('a newly opened order starts with the remembered setting', zgrid2.classList.contains('rq-hide-zero-qty'), true);
+  check('each order starts showing every line (the setting is not carried over)', zgrid2.classList.contains('rq-only-zero-qty'), false);
+  check('an order with no 0-qty lines says so', zgrid2.toolbar.kids[0].title, 'No lines with 0 quantity here');
   ZQ.attachZeroQtyFilter(zgrid2);
   check('attaching twice adds one button', zgrid2.toolbar.kids.length, 1);
-  zqDoc.grids = [zgrid, zgrid2];
-  zbtn.handlers.click({ stopPropagation() {} });
-  check('turning it off shows the lines on every open order',
-        [zgrid.classList.contains('rq-hide-zero-qty'), zgrid2.classList.contains('rq-hide-zero-qty')], [false, false]);
+  check('nothing is stored', zqStore.getItem('rq-hide-zero-qty'), null);
 
+  const zqCss = fs.readFileSync('js/rq_all_pages.js', 'utf8');
+  check('the filter hides every line that is not 0 qty, except one being edited',
+        zqCss.includes(".rq-only-zero-qty tbody > tr:not(.rq-zero-qty):not(.rq-qty-editing) { display: none !important; }"), true);
   const poGrid = mkGrid([mkQtyRow('0')], { form: 'PurchaseOrderController' });
   ZQ.attachZeroQtyFilter(poGrid);
   const kitGrid = mkGrid([mkQtyRow('0')], { name: 'InventoryKitGrid' });
