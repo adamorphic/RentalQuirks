@@ -1372,6 +1372,123 @@ const NOW = new Date(2026, 2, 5, 13, 30).getTime(); // crosses a month boundary 
   check('the card cache no longer lives in sessionStorage alone',
         /sessionStorage\.setItem\(SECTION_SS_PREFIX/.test(dashSrc15), false);
 
+  // -- Session restore (RentalWorks tabs across a refresh) ------------------------
+  // The real code from rq_quiknav_custom.js against a fake tab bar.
+  console.log('session restore:');
+  const qnSrc = fs.readFileSync('js/rq_quiknav_custom.js', 'utf8');
+  const mkRW = () => {
+    let nextPage = 1;
+    const tabs = [];
+    const pages = new Map(); // pageId -> { module, id, number, loaded }
+    const rw = { tabs, pages, opened: [], clicks: [] };
+    rw.addTab = (tabtype, caption, page = null) => {
+      const pageId = 'p' + nextPage++;
+      const tab = { dataset: { tabtype, caption, tabpageid: pageId }, active: false,
+        classList: { contains: (c) => c === 'active' && tab.active },
+        querySelector: (s) => s === '.delete' ? { click: () => tabs.splice(tabs.indexOf(tab), 1) } : null,
+        click: () => { tabs.forEach(t => t.active = false); tab.active = true; rw.clicks.push(caption); } };
+      tabs.push(tab);
+      if (page) pages.set(pageId, page);
+      return tab;
+    };
+    rw.document = {
+      querySelectorAll: () => [...tabs],
+      querySelector: (s) => tabs.find(t => s.endsWith(`[data-tabpageid="${t.dataset.tabpageid}"]`)) ?? null,
+      getElementById: (id) => {
+        const p = pages.get(id);
+        if (!p) return null;
+        return { querySelector: (s) => {
+          if (s === '[data-controller]') return { dataset: { controller: p.module + 'Controller' } };
+          if (s === '.form_load_complete') return p.loaded ? {} : null;
+          if (s === `[data-datafield="${p.module}Id"] input`) return p.loaded ? { value: p.id } : null;
+          if (s === `[data-datafield="${p.module}Number"] input`) return p.loaded ? { value: p.number } : null;
+          return null;
+        } };
+      },
+    };
+    rw.RQ = {
+      api: {
+        module_identifier_names: (m) => m === 'Order' ? { id: 'OrderId', code: 'OrderNumber' } : null,
+        get_id_from_code: async (m, n) => n === 'LOOKUP' ? 'ID-LOOKUP' : null,
+        open_form_tab: (m, id) => { rw.opened.push(id); rw.addTab('FORM', m + ' (loading)', { module: m, id, number: null, loaded: false }); },
+      },
+      load_module_as_tab: (nav) => { rw.opened.push(nav); rw.addTab('BROWSE', nav.replace('nav:', '')); },
+    };
+    rw.window = { masterController: { navigation: [{ caption: 'Orders', navigation: 'nav:Orders' }, { caption: 'Quotes', navigation: 'nav:Quotes' }] } };
+    return rw;
+  };
+  const restoreFns = ['getNavFromCaption', 'loadedFormEntry', 'currentTabs', 'sameTab', 'saveTabs', 'waitFor', 'restoreTabs']
+    .map(n => extractFn('js/rq_quiknav_custom.js', n)).join('\n');
+  const helpers = qnSrc.slice(qnSrc.indexOf('  const sleep = (ms)'), qnSrc.indexOf('  async function restoreTabs'))
+    .replace(extractFn('js/rq_quiknav_custom.js', 'waitFor'), '');
+  const mkSession = (rw, session) => new Function('document', 'sessionStorage', 'window', 'RQ', 'FwModule', 'console',
+    "const STORAGE_KEY = 'rq-session-tabs'; const TAB_SELECTOR = '#moduletabs > .tabs > .tabcontainer > .tab';" +
+    'const MAX_RESTORE_TRIES = 3; let restored = false; let isRestoring = false;' +
+    'const knownForms = new Map(); let unrestored = [];' + helpers + restoreFns +
+    '; return { saveTabs, restoreTabs, unrestored: () => unrestored };')(
+    rw.document, session, rw.window, rw.RQ, {}, { log() {}, warn() {} });
+  const savedIn = (session) => JSON.parse(session.getItem('rq-session-tabs') || '[]');
+
+  // A session saved before a refresh, then RentalWorks starting up with its own default tab.
+  const sess = storageProxy({ 'rq-session-tabs': JSON.stringify([
+    { tabtype: 'BROWSE', caption: 'Orders', active: false },
+    { tabtype: 'FORM', module: 'Order', recordId: 'ID-1', recordNumber: 'LA1', active: true },
+    { tabtype: 'BROWSE', caption: 'Gone Module', active: false },
+    { tabtype: 'FORM', module: 'Order', recordId: null, recordNumber: 'LOOKUP', active: false },
+  ]) });
+  const rw1 = mkRW();
+  rw1.addTab('BROWSE', 'Dashboard');
+  const S1 = mkSession(rw1, sess);
+  S1.saveTabs();
+  check('nothing is saved before the restore (RW\'s startup tabs cannot overwrite the session)',
+        savedIn(sess).length, 4);
+  await S1.restoreTabs();
+  check('RW\'s own startup tab is closed', rw1.tabs.some(t => t.dataset.caption === 'Dashboard'), false);
+  check('saved tabs reopen in order', rw1.opened, ['nav:Orders', 'ID-1', 'ID-LOOKUP']);
+  check('the tab that was active is active again',
+        rw1.tabs.find(t => t.active)?.dataset.tabpageid, rw1.tabs.find(t => rw1.pages.get(t.dataset.tabpageid)?.id === 'ID-1')?.dataset.tabpageid);
+  const after1 = savedIn(sess);
+  check('forms still loading keep their place in the saved session',
+        after1.filter(t => t.tabtype === 'FORM').map(t => t.recordId), ['ID-1', 'ID-LOOKUP']);
+  check('a tab that could not reopen stays saved for a retry',
+        after1.filter(t => t.caption === 'Gone Module').map(t => t.tries), [1]);
+
+  // Refreshed again while the forms are still loading: nothing is lost.
+  const rw2 = mkRW();
+  const S2 = mkSession(rw2, sess);
+  await S2.restoreTabs();
+  check('a refresh before the forms finished loading still restores them',
+        rw2.opened, ['nav:Orders', 'ID-1', 'ID-LOOKUP']);
+  check('the retry counts up', savedIn(sess).find(t => t.caption === 'Gone Module')?.tries, 2);
+  const rw3 = mkRW();
+  await mkSession(rw3, sess).restoreTabs();
+  check('and gives up after three tries', savedIn(sess).some(t => t.caption === 'Gone Module'), false);
+
+  // Normal use after a restore.
+  const sess4 = storageProxy({ 'rq-session-tabs': JSON.stringify([{ tabtype: 'BROWSE', caption: 'Quotes', active: true, tries: 1 }]) });
+  const rw4 = mkRW();
+  rw4.window.masterController.navigation = [{ caption: 'Orders', navigation: 'nav:Orders' }]; // Quotes missing this time
+  const S4 = mkSession(rw4, sess4);
+  await S4.restoreTabs();
+  check('an unrestored tab is listed once restore ends', S4.unrestored().map(t => t.caption), ['Quotes']);
+  rw4.addTab('BROWSE', 'Quotes');
+  S4.saveTabs();
+  check('it stops being a retry once the user opens it themselves',
+        [S4.unrestored().length, savedIn(sess4).map(t => [t.caption, t.tries ?? null])], [0, [['Quotes', null]]]);
+  const loadedTab = rw4.addTab('FORM', 'LA9', { module: 'Order', id: 'ID-9', number: 'LA9', loaded: true });
+  loadedTab.click();
+  rw4.addTab('FORM', 'New (loading)', { module: 'Order', id: null, number: null, loaded: false });
+  S4.saveTabs();
+  const s4 = savedIn(sess4);
+  check('a loaded form saves its record', s4.find(t => t.recordId === 'ID-9')?.recordNumber, 'LA9');
+  check('the active tab is recorded', s4.filter(t => t.active).map(t => t.recordId), ['ID-9']);
+  check('a brand-new form still loading does not block saving the rest', s4.length, 2);
+
+  check('the save watcher covers the whole tab bar, not just its top level',
+        /tabBarObserver\.observe\(tabBar, \{ childList: true, subtree: true, attributes: true, attributeFilter: \['class'\] \}\)/.test(qnSrc), true);
+  check('and rebinds when RentalWorks replaces the bar', /RQ\.onTabBar\(tabBar => \{\s*tabBarObserver\?\.disconnect\(\);/.test(qnSrc), true);
+  check('a loading form no longer blocks the whole save', /const anyLoading/.test(qnSrc), false);
+
   // -- Hover cards -------------------------------------------------------------
   // The real hover code and attachExpandButton, against a fake DOM and a short delay.
   console.log('hover cards:');

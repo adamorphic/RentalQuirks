@@ -1318,10 +1318,35 @@ del.addEventListener('mouseleave', () => { del.style.color = '#f88'; del.style.b
 
 
 // Session restore — reopen tabs on refresh like Chrome
+//
+// The open RentalWorks tabs are saved to sessionStorage (per browser tab, which
+// survives a refresh) whenever they change, and reopened after a refresh, along
+// with whichever one was active.
+//
+// Things this deliberately handles:
+// - A form tab still loading has no record id on its form yet. It keeps the
+//   entry it was opened with (or last had loaded) instead of blocking the save:
+//   refreshing because a form hung must not lose every tab opened since.
+// - A tab that cannot be reopened yet (module menu not built, lookup failed) stays
+//   in the session and is retried on the next refresh, up to MAX_RESTORE_TRIES.
+// - Nothing is saved until the restore has run, so the tabs RentalWorks opens by
+//   itself at startup can never overwrite the session about to be restored.
+//
+// Cost: saves are debounced and triggered only by changes inside the tab bar
+// (a small subtree) and by forms finishing their load (a watcher that already
+// runs for other features). A save reads a few dozen tabs and writes one key.
 (function(RQ) {
   const STORAGE_KEY = 'rq-session-tabs';
+  const TAB_SELECTOR = '#moduletabs > .tabs > .tabcontainer > .tab';
+  const SAVE_DEBOUNCE_MS = 300;
+  const MAX_RESTORE_TRIES = 3;
+  let restored = false;   // no saving until the restore has run
   let isRestoring = false;
   let saveDebounceTimer = null;
+  // tabpageid → saved entry, for form tabs whose record is known.
+  const knownForms = new Map();
+  // Saved tabs not reopened yet; kept in the session so the next refresh retries.
+  let unrestored = [];
 
   function getNavFromCaption(caption) {
     let nav = null;
@@ -1335,70 +1360,96 @@ del.addEventListener('mouseleave', () => { del.style.color = '#f88'; del.style.b
     return nav;
   }
 
-  function saveTabs() {
-    // Don't save a partial snapshot while restore is still opening tabs
-    if (isRestoring) return;
-
-    const tabs = [...document.querySelectorAll('#moduletabs > .tabs > .tabcontainer > .tab')]
-      .map(tab => {
-        const tabtype = tab.dataset.tabtype;
-        const caption = tab.dataset.caption;
-
-        if (tabtype === 'FORM') {
-          const tabpage = document.getElementById(tab.dataset.tabpageid);
-          const form = tabpage?.querySelector('[data-controller]');
-          if (!form) return null;
-          const controller = form.dataset.controller;
-          const module = controller.replace('Controller', '');
-          // Use known field names when available; fall back to the ${module}X convention
-          const fieldNames = RQ.api.module_identifier_names?.(module);
-          const idField   = fieldNames?.id   ?? `${module}Id`;
-          const codeField = fieldNames?.code ?? `${module}Number`;
-          const recordId     = tabpage.querySelector(`[data-datafield="${idField}"] input`)?.value || null;
-          const recordNumber = tabpage.querySelector(`[data-datafield="${codeField}"] input`)?.value || null;
-          if (!recordId && !recordNumber) return null;
-          return { tabtype: 'FORM', module, recordId, recordNumber };
-        }
-
-        if (tabtype === 'BROWSE' && caption) {
-          return { tabtype: 'BROWSE', caption };
-        }
-
-        return null;
-      })
-      .filter(Boolean);
-
-    // Don't save if any forms are still loading
-    const anyLoading = [...document.querySelectorAll('#moduletabs .tabpage[data-tabtype="FORM"]')]
-      .some(tp => !tp.querySelector('.form_load_complete'));
-    if (anyLoading) return;
-
-    if (tabs.length > 0) {
-      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(tabs));
-    } else {
-      sessionStorage.removeItem(STORAGE_KEY);
-    }
+  // The record a loaded form tab shows, or null while it is still loading.
+  function loadedFormEntry(tab) {
+    const tabpage = document.getElementById(tab.dataset.tabpageid);
+    const form = tabpage?.querySelector('[data-controller]');
+    if (!form || !tabpage.querySelector('.form_load_complete')) return null;
+    const module = form.dataset.controller.replace('Controller', '');
+    // Use known field names when available; fall back to the ${module}X convention
+    const fieldNames = RQ.api.module_identifier_names?.(module);
+    const idField   = fieldNames?.id   ?? `${module}Id`;
+    const codeField = fieldNames?.code ?? `${module}Number`;
+    const recordId     = tabpage.querySelector(`[data-datafield="${idField}"] input`)?.value || null;
+    const recordNumber = tabpage.querySelector(`[data-datafield="${codeField}"] input`)?.value || null;
+    if (!recordId && !recordNumber) return null;
+    return { tabtype: 'FORM', module, recordId, recordNumber };
   }
+
+  function currentTabs() {
+    return [...document.querySelectorAll(TAB_SELECTOR)].map(tab => {
+      const active = tab.classList.contains('active');
+      if (tab.dataset.tabtype === 'FORM') {
+        const pageId = tab.dataset.tabpageid;
+        const loaded = loadedFormEntry(tab);
+        if (loaded) knownForms.set(pageId, loaded);
+        const entry = loaded ?? knownForms.get(pageId);
+        return entry ? { ...entry, active } : null;
+      }
+      if (tab.dataset.tabtype === 'BROWSE' && tab.dataset.caption) {
+        return { tabtype: 'BROWSE', caption: tab.dataset.caption, active };
+      }
+      return null;
+    }).filter(Boolean);
+  }
+
+  function sameTab(a, b) {
+    if (a.tabtype !== b.tabtype) return false;
+    if (a.tabtype === 'BROWSE') return a.caption === b.caption;
+    return a.module === b.module &&
+      ((a.recordId && a.recordId === b.recordId) || (a.recordNumber && a.recordNumber === b.recordNumber));
+  }
+
+  function saveTabs() {
+    if (!restored || isRestoring) return;
+    const tabs = currentTabs();
+    // A tab still waiting for a retry, unless the user has since opened it.
+    unrestored = unrestored.filter(u => !tabs.some(t => sameTab(t, u)));
+    const all = [...tabs, ...unrestored];
+    try {
+      if (all.length > 0) sessionStorage.setItem(STORAGE_KEY, JSON.stringify(all));
+      else sessionStorage.removeItem(STORAGE_KEY);
+    } catch {}
+  }
+
+  function scheduleSave() {
+    clearTimeout(saveDebounceTimer);
+    saveDebounceTimer = setTimeout(saveTabs, SAVE_DEBOUNCE_MS);
+  }
+
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  async function waitFor(test, timeoutMs) {
+    const end = Date.now() + timeoutMs;
+    while (!test()) {
+      if (Date.now() > end) return false;
+      await sleep(100);
+    }
+    return true;
+  }
+
+  const tabPageIds = () => new Set([...document.querySelectorAll(TAB_SELECTOR)].map(t => t.dataset.tabpageid));
 
   async function restoreTabs() {
     isRestoring = true;
+    let activeTab = null;
     try {
       const saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || '[]');
       if (saved.length === 0) return;
 
+      // Browse tabs reopen through the module menu, which RW may still be building.
+      if (saved.some(t => t.tabtype === 'BROWSE')) {
+        await waitFor(() => window.masterController?.navigation?.length > 0, 5000);
+      }
+
       const savedCaptions = new Set(saved.map(t => t.caption).filter(Boolean));
 
       // Close any tabs RentalWorks auto-opened that weren't in our saved session
-      [...document.querySelectorAll('#moduletabs > .tabs > .tabcontainer > .tab')]
-        .forEach(tab => {
-          if (tab.dataset.tabtype === 'BROWSE' && !savedCaptions.has(tab.dataset.caption))
-            tab.querySelector('.delete')?.click();
-        });
+      [...document.querySelectorAll(TAB_SELECTOR)].forEach(tab => {
+        if (tab.dataset.tabtype === 'BROWSE' && !savedCaptions.has(tab.dataset.caption))
+          tab.querySelector('.delete')?.click();
+      });
 
-      const alreadyOpen = new Set(
-        [...document.querySelectorAll('#moduletabs > .tabs > .tabcontainer > .tab')]
-          .map(t => t.dataset.caption)
-      );
+      const alreadyOpen = new Set([...document.querySelectorAll(TAB_SELECTOR)].map(t => t.dataset.caption));
 
       // Pre-resolve all FORM tab IDs in parallel.
       // Use the saved recordId directly when available; only hit the API when we only have a recordNumber.
@@ -1412,60 +1463,94 @@ del.addEventListener('mouseleave', () => { del.style.color = '#f88'; del.style.b
         })
       );
 
+      const failed = [];
+      const retryLater = (tab) => {
+        const tries = (tab.tries ?? 0) + 1;
+        if (tries < MAX_RESTORE_TRIES) failed.push({ ...tab, active: false, tries });
+        else console.warn('[RQ] Session restore gave up on', tab);
+      };
+
       // Open all tabs in saved order — preserves original left-to-right layout
       for (const [i, tab] of saved.entries()) {
-        if (tab.tabtype === 'BROWSE' && !alreadyOpen.has(tab.caption)) {
-          const nav = getNavFromCaption(tab.caption);
-          if (nav) RQ.load_module_as_tab(nav);
+        if (tab.tabtype === 'BROWSE') {
+          if (!alreadyOpen.has(tab.caption)) {
+            const nav = getNavFromCaption(tab.caption);
+            if (!nav) { retryLater(tab); continue; }
+            RQ.load_module_as_tab(nav);
+          }
+          if (tab.active) activeTab = { caption: tab.caption };
         } else if (tab.tabtype === 'FORM') {
           const id = resolvedIds.get(i);
-          if (!id) continue;
-          if (RQ.api.module_identifier_names?.(tab.module)) {
-            // Known module — open_form_tab handles dedup and uses the right ID field
-            RQ.api.open_form_tab(tab.module, id);
-          } else {
-            // Unknown module — open_form_tab would throw; call the RW controller directly
-            const ctrl = window[`${tab.module}Controller`];
-            if (!ctrl?.loadForm) continue;
-            const newForm = ctrl.loadForm({ [`${tab.module}Id`]: id });
-            if (newForm) FwModule.openModuleTab(newForm, (newForm.attr?.('data-caption') ?? tab.module) + ' (loading)', true, 'FORM', true);
+          if (!id) { retryLater(tab); continue; }
+          const before = tabPageIds();
+          try {
+            if (RQ.api.module_identifier_names?.(tab.module)) {
+              // Known module — open_form_tab handles dedup and uses the right ID field
+              RQ.api.open_form_tab(tab.module, id);
+            } else {
+              // Unknown module — open_form_tab would throw; call the RW controller directly
+              const ctrl = window[`${tab.module}Controller`];
+              if (!ctrl?.loadForm) { retryLater(tab); continue; }
+              const newForm = ctrl.loadForm({ [`${tab.module}Id`]: id });
+              if (newForm) FwModule.openModuleTab(newForm, (newForm.attr?.('data-caption') ?? tab.module) + ' (loading)', true, 'FORM', true);
+            }
+          } catch (e) {
+            console.warn('[RQ] Session restore could not open', tab, e);
+            retryLater(tab);
+            continue;
+          }
+          // The tab opens at once, loading; remember what it holds so it is saved
+          // correctly even if the page is refreshed again before it finishes.
+          const pageId = [...tabPageIds()].find(p => !before.has(p));
+          if (pageId) {
+            knownForms.set(pageId, { tabtype: 'FORM', module: tab.module, recordId: id, recordNumber: tab.recordNumber ?? null });
+            if (tab.active) activeTab = { pageId };
           }
         }
       }
+      unrestored = failed;
 
-      console.log(`[RQ] Session restored ${saved.length} tab(s)`);
+      console.log(`[RQ] Session restored ${saved.length - failed.length} of ${saved.length} tab(s)` +
+        (failed.length ? ` (${failed.length} will be retried next refresh)` : ''));
     } catch(e) {
       console.warn('[RQ] Session restore failed:', e);
     } finally {
+      // Bring back the tab that was active.
+      const el = activeTab?.pageId
+        ? document.querySelector(`${TAB_SELECTOR}[data-tabpageid="${activeTab.pageId}"]`)
+        : activeTab?.caption
+          ? [...document.querySelectorAll(TAB_SELECTOR)].find(t => t.dataset.tabtype === 'BROWSE' && t.dataset.caption === activeTab.caption)
+          : null;
+      try { el?.click(); } catch {}
       isRestoring = false;
-      // Write the actual restored state (no-ops if forms are still loading;
-      // beforeunload / visibilitychange will catch it once they finish)
+      restored = true;
       saveTabs();
     }
   }
-
 
   function initSessionRestore() {
     window.addEventListener('beforeunload', saveTabs);
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') saveTabs();
     });
-
-    elementReady('#moduletabs > .tabs').then(tabContainer => {
-      // Debounced save: cancel any pending save before scheduling a new one so
-      // multiple rapid tab mutations don't stack up independent saveTabs calls
-      new MutationObserver(() => {
-        clearTimeout(saveDebounceTimer);
-        saveDebounceTimer = setTimeout(saveTabs, 200);
-      }).observe(tabContainer, { childList: true });
-      setTimeout(restoreTabs, 50);
-    });
-
+    elementReady('#moduletabs > .tabs').then(() => setTimeout(restoreTabs, 50));
     console.log('[RQ] Session restore initialized');
   }
 
   RQ.runOnAppLoad ||= [];
   if (RQ.customFeatures.sessionRestore) {
     RQ.runOnAppLoad.push(initSessionRestore);
+    // Save when tabs open, close or get renamed, or the active tab changes. The
+    // previous watcher only saw direct children of .tabs (the tabs are a level
+    // deeper) and stayed on the old bar after RW replaced it; RQ.onTabBar rebinds.
+    let tabBarObserver = null;
+    RQ.onTabBar(tabBar => {
+      tabBarObserver?.disconnect();
+      tabBarObserver = new MutationObserver(scheduleSave);
+      tabBarObserver.observe(tabBar, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+      scheduleSave();
+    });
+    // A form finishing its load is when its record becomes known.
+    RQ.onFormLoadComplete(scheduleSave);
   }
 })(window.RentalQuirks);
