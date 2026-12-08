@@ -193,35 +193,67 @@
   const PREPS_CACHE_TTL   = 8 * 60 * 1000; // 8 minutes
   let prepsCache = null; // { groups: [{date, str, rows}], fetchedAt }
 
-  // ── Persistent section cache (survives page reloads within same session) ──
+  // ── Persistent card cache, shared by every RentalWorks tab ──
+  // localStorage, not sessionStorage: sessionStorage is private to each tab, so
+  // refreshing in one tab left every other tab on its own older copy. A write
+  // here also reaches the other open tabs as a 'storage' event, and they redraw
+  // from it without fetching again (see onSharedCacheChange).
+  // If localStorage is full, the copy falls back to this tab's sessionStorage
+  // (the old behaviour) and the shared copy is removed, so no tab reads it stale.
   const SECTION_SS_PREFIX = 'rq-cache-section-';
   const PREPS_SS_KEY = 'rq-cache-preps';
 
+  function readSharedCache(storageKey) {
+    let best = null;
+    for (const store of [localStorage, sessionStorage]) {
+      try {
+        const raw = store.getItem(storageKey);
+        if (!raw) continue;
+        const p = JSON.parse(raw);
+        if (!best || (p?.fetchedAt || 0) > (best.fetchedAt || 0)) best = p;
+      } catch {}
+    }
+    return best;
+  }
+
+  function writeSharedCache(storageKey, data) {
+    const json = JSON.stringify(data);
+    try {
+      localStorage.setItem(storageKey, json);
+      try { sessionStorage.removeItem(storageKey); } catch {}
+      return;
+    } catch {}
+    try { localStorage.removeItem(storageKey); } catch {}
+    try { sessionStorage.setItem(storageKey, json); } catch {}
+  }
+
+  function removeSharedCache(storageKey) {
+    try { localStorage.removeItem(storageKey); } catch {}
+    try { sessionStorage.removeItem(storageKey); } catch {}
+  }
+
   function getCachedSection(key) {
     if (agentSectionCache.has(key)) return agentSectionCache.get(key);
-    try {
-      const raw = sessionStorage.getItem(SECTION_SS_PREFIX + key);
-      if (raw) { const p = JSON.parse(raw); agentSectionCache.set(key, p); return p; }
-    } catch {}
-    return null;
+    const p = readSharedCache(SECTION_SS_PREFIX + key);
+    if (p) agentSectionCache.set(key, p);
+    return p;
   }
 
   function setCachedSection(key, data) {
     agentSectionCache.set(key, data);
-    try { sessionStorage.setItem(SECTION_SS_PREFIX + key, JSON.stringify(data)); } catch {}
+    writeSharedCache(SECTION_SS_PREFIX + key, data);
   }
 
   function clearCachedSection(key) {
     agentSectionCache.delete(key);
-    try { sessionStorage.removeItem(SECTION_SS_PREFIX + key); } catch {}
+    removeSharedCache(SECTION_SS_PREFIX + key);
   }
 
   function getCachedPreps() {
     if (prepsCache) return prepsCache;
     try {
-      const raw = sessionStorage.getItem(PREPS_SS_KEY);
-      if (raw) {
-        const p = JSON.parse(raw);
+      const p = readSharedCache(PREPS_SS_KEY);
+      if (p) {
         p.rwData = new Map(p.rwData);
         p.groups = p.groups.map(g => ({ ...g, date: new Date(g.date) }));
         prepsCache = p;
@@ -231,17 +263,70 @@
     return null;
   }
 
+  // The stored form of the Preps cache (Map and Dates flattened).
+  function storedPreps(data) {
+    return data ? { ...data, rwData: data.rwData instanceof Map ? [...data.rwData.entries()] : data.rwData } : null;
+  }
+
   function setCachedPreps(data) {
     prepsCache = data;
-    try {
-      sessionStorage.setItem(PREPS_SS_KEY, JSON.stringify({ ...data, rwData: [...data.rwData.entries()] }));
-    } catch {}
+    try { writeSharedCache(PREPS_SS_KEY, storedPreps(data)); } catch {}
   }
 
   function clearPrepsCache() {
     prepsCache = null;
-    try { sessionStorage.removeItem(PREPS_SS_KEY); } catch {}
+    removeSharedCache(PREPS_SS_KEY);
   }
+
+  // A card's cached content, minus when it was fetched: every refresh rewrites
+  // the cache even when nothing changed, so only this tells a real change apart.
+  function cacheContent(entry) {
+    if (!entry) return null;
+    try { return JSON.stringify({ ...entry, fetchedAt: 0 }); } catch { return null; }
+  }
+
+  // Another tab refreshed (or cleared) a card's cache. This tab drops its own
+  // memory copy, so its next read sees the shared one, and redraws an on-screen
+  // card from it - but only when the content actually differs from what this tab
+  // last had, because a redraw collapses whatever the user has expanded.
+  // `before` is this tab's memory copy when it has one (what it drew), otherwise
+  // the shared value the event replaced.
+  function onSharedCacheChange(e) {
+    if (e.key === null) { agentSectionCache.clear(); prepsCache = null; return; } // storage cleared
+    const parse = (v) => { try { return v ? JSON.parse(v) : null; } catch { return null; } };
+
+    if (e.key === PREPS_SS_KEY) {
+      const before = prepsCache ? storedPreps(prepsCache) : parse(e.oldValue);
+      prepsCache = null;
+      const after = getCachedPreps();
+      if (after && cacheContent(before) !== cacheContent(storedPreps(after)) &&
+          document.getElementById('rq-card-body-preps')) {
+        renderPreps(after.groups, after.rwData);
+      }
+      updateCardAges();
+      return;
+    }
+
+    if (!e.key.startsWith(SECTION_SS_PREFIX)) return;
+    const id = e.key.slice(SECTION_SS_PREFIX.length);
+    const before = agentSectionCache.get(id) ?? parse(e.oldValue);
+    agentSectionCache.delete(id);
+    const after = getCachedSection(id);
+    // A clear is always followed by that tab's reload; keep showing what we have.
+    if (after && cacheContent(before) !== cacheContent(after) &&
+        document.getElementById('rq-card-body-' + id)) {
+      const cfg = AGENT_SECTIONS[id];
+      if (cfg) {
+        dropChangedDetails(cfg, before?.items, after.items);
+        prePopulateDetailCache(cfg, after.items);
+        renderBuiltinRows(id, after.items, cfg.module, cfg.icon);
+      } else if (id === 'subrentals') renderSubRentals(after.groups);
+      else if (id === 'shortages')    renderShortages(after.groups);
+      else if (id === 'today' && after.day === ymdLocal(new Date())) renderToday(after.data);
+    }
+    updateCardAges();
+  }
+  window.addEventListener('storage', onSharedCacheChange);
 
   // "Did a refresh bring back anything new?" A background refresh that returns
   // identical data must not rebuild its card: a rebuild collapses any row the
@@ -4148,7 +4233,12 @@
     if (!tabs) return;
     const visible = new Set(getActiveTab(tabs).sections);
     for (const [id, load] of Object.entries(NETWORK_CARD_LOADERS)) {
-      if (visible.has(id)) load(mode);
+      if (!visible.has(id)) continue;
+      // The cache is shared between tabs: if another tab fetched this card a
+      // moment ago, a background refresh here would only repeat its requests.
+      const at = mode === 'background' ? cardFetchedAt(id) : null;
+      if (at && Date.now() - at < RETURN_REFRESH_GAP) continue;
+      load(mode);
     }
   }
 
@@ -4495,6 +4585,16 @@
     });
   }
 
+  // A list row that changed makes its cached detail stale (the detail would
+  // otherwise keep showing, say, the old dates for up to DETAIL_TTL).
+  function dropChangedDetails(cfg, oldItems, newItems) {
+    const before = new Map((oldItems || []).map(i => [i[cfg.numberField], JSON.stringify(i)]));
+    for (const i of newItems || []) {
+      const prev = before.get(i[cfg.numberField]);
+      if (prev !== undefined && prev !== JSON.stringify(i)) detailCache.delete(cfg.module + ':' + i[cfg.numberField]);
+    }
+  }
+
   function loadAgentSection(cardId, forceRefresh = false) {
     const cfg = AGENT_SECTIONS[cardId];
     const body = document.getElementById('rq-card-body-' + cardId);
@@ -4542,13 +4642,7 @@
         const items = (r?.Items ?? []).filter(i => !hidden.has(i.Status) && keep(i));
         // forceRefresh === true is an explicit refresh and always redraws;
         // 'background' redraws only if something actually changed.
-        if (cached) {
-          const before = new Map((cached.items || []).map(i => [i[cfg.numberField], JSON.stringify(i)]));
-          for (const i of items) {
-            const prev = before.get(i[cfg.numberField]);
-            if (prev !== undefined && prev !== JSON.stringify(i)) detailCache.delete(cfg.module + ':' + i[cfg.numberField]);
-          }
-        }
+        if (cached) dropChangedDetails(cfg, cached.items, items);
         const unchanged = forceRefresh !== true && cached && sameData(items, cached.items);
         prePopulateDetailCache(cfg, items);
         setCachedSection(cardId, { items, fetchedAt: Date.now() });

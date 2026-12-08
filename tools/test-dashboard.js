@@ -771,15 +771,25 @@ const NOW = new Date(2026, 2, 5, 13, 30).getTime(); // crosses a month boundary 
 
   // refreshNetworkCards touches only visible network cards, passing the mode on.
   const loaded = [];
-  const RN = new Function('NETWORK_CARD_LOADERS', 'loadTabs', 'getActiveTab',
+  const fetchedAtFor = {};
+  const RN = new Function('NETWORK_CARD_LOADERS', 'loadTabs', 'getActiveTab', 'cardFetchedAt', 'RETURN_REFRESH_GAP',
     extractFn('js/rq_dashboard.js', 'refreshNetworkCards') + '; return refreshNetworkCards;')(
     Object.fromEntries(['myorders', 'myquotes', 'mypos', 'subrentals', 'preps']
       .map(id => [id, (mode) => loaded.push([id, mode])])),
-    () => [{}], () => ({ sections: ['bookmarks', 'myorders', 'preps', 'custom-1'] }));
+    () => [{}], () => ({ sections: ['bookmarks', 'myorders', 'preps', 'custom-1'] }),
+    (id) => fetchedAtFor[id] ?? null, 60000);
   RN('background');
   check('only visible network cards are refreshed',
         loaded.map(l => l[0]), ['myorders', 'preps']);
   check('and they receive the mode', loaded.map(l => l[1]), ['background', 'background']);
+  loaded.length = 0;
+  fetchedAtFor.myorders = Date.now() - 5000; // another tab just fetched it
+  RN('background');
+  check('a background refresh skips a card another tab fetched moments ago', loaded.map(l => l[0]), ['preps']);
+  loaded.length = 0;
+  RN(true);
+  check('an explicit refresh still fetches it', loaded.map(l => l[0]), ['myorders', 'preps']);
+  delete fetchedAtFor.myorders;
 
   // autoRefresh does nothing unless the panel is open and the tab is visible.
   const runAuto = (open, visibility) => {
@@ -1268,6 +1278,97 @@ const NOW = new Date(2026, 2, 5, 13, 30).getTime(); // crosses a month boundary 
         /name: 'PurchaseOrder',[^\n]*display: \['Description', 'PurchaseOrderNumber'\]/.test(dashSrc15), true);
   check('Up/Down/Enter/Escape are handled in the search box',
         ['ArrowDown', 'ArrowUp', 'Enter', 'Escape'].every(k => dashSrc15.includes(`e.key === '${k}'`)), true);
+
+  // -- Cache shared between tabs ------------------------------------------------
+  // Two simulated tabs: one localStorage between them, a sessionStorage and memory
+  // each, running the real cache code. Storage events are delivered by hand.
+  console.log('cross-tab cache:');
+  const sharedLocal = storageProxy();
+  const mkTab = (session = storageProxy()) => {
+    const drawn = [];
+    const details = new Map();
+    const t = new Function('localStorage', 'sessionStorage', 'document', 'AGENT_SECTIONS', 'detailCache',
+      'prePopulateDetailCache', 'renderBuiltinRows', 'renderSubRentals', 'renderShortages', 'renderToday',
+      'renderPreps', 'updateCardAges', 'ymdLocal',
+      "const SECTION_SS_PREFIX = 'rq-cache-section-'; const PREPS_SS_KEY = 'rq-cache-preps';" +
+      'const agentSectionCache = new Map(); let prepsCache = null;' +
+      ['readSharedCache', 'writeSharedCache', 'removeSharedCache', 'getCachedSection', 'setCachedSection',
+       'clearCachedSection', 'getCachedPreps', 'storedPreps', 'setCachedPreps', 'cacheContent',
+       'dropChangedDetails', 'onSharedCacheChange'].map(n => extractFn('js/rq_dashboard.js', n)).join('') +
+      '; return { getCachedSection, setCachedSection, clearCachedSection, getCachedPreps, setCachedPreps, onSharedCacheChange };')(
+      sharedLocal, session, { getElementById: (id) => id.startsWith('rq-card-body-') ? {} : null },
+      { myorders: { module: 'Order', icon: 'x', numberField: 'OrderNumber' } }, details,
+      () => {}, (id, items) => drawn.push([id, items.map(i => i.OrderNumber)]),
+      (g) => drawn.push(['subrentals', g]), (g) => drawn.push(['shortages', g]),
+      (d) => drawn.push(['today', d]), (g) => drawn.push(['preps', g.length]), () => {},
+      (d) => d.toLocaleDateString('en-CA'));
+    return Object.assign(t, { drawn, details, session });
+  };
+  // What a browser does on a localStorage write: tell every *other* tab.
+  const writeFrom = (tab, others, fn) => {
+    const before = sharedLocal._dump();
+    fn(tab);
+    const after = sharedLocal._dump();
+    for (const k of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      if (before[k] === after[k]) continue;
+      others.forEach(o => o.onSharedCacheChange({ key: k, oldValue: before[k] ?? null, newValue: after[k] ?? null }));
+    }
+  };
+
+  const tabA = mkTab(), tabB = mkTab();
+  writeFrom(tabA, [tabB], a => a.setCachedSection('myorders', { items: [{ OrderNumber: 'A1' }], fetchedAt: 1000 }));
+  check('a refresh in one tab is readable from another', tabB.getCachedSection('myorders')?.items[0].OrderNumber, 'A1');
+  check('an open card in the other tab redraws from it', tabB.drawn, [['myorders', ['A1']]]);
+  check('nothing is left in per-tab storage', Object.keys(tabA.session._dump()).length, 0);
+
+  tabB.drawn.length = 0;
+  writeFrom(tabA, [tabB], a => a.setCachedSection('myorders', { items: [{ OrderNumber: 'A1' }], fetchedAt: 2000 }));
+  check('a refresh that found nothing new does not redraw (expanded rows stay open)', tabB.drawn, []);
+  check('but the other tab sees the newer fetch time', tabB.getCachedSection('myorders').fetchedAt, 2000);
+
+  tabB.getCachedSection('myorders'); // B now holds A's copy in memory
+  writeFrom(tabA, [tabB], a => a.setCachedSection('myorders', { items: [{ OrderNumber: 'A1', Status: 'X' }, { OrderNumber: 'A2' }], fetchedAt: 3000 }));
+  check('a real change redraws', tabB.drawn, [['myorders', ['A1', 'A2']]]);
+
+  tabB.details.set('Order:A1', { data: {}, fetchedAt: 1 });
+  writeFrom(tabA, [tabB], a => a.setCachedSection('myorders', { items: [{ OrderNumber: 'A1', Status: 'Y' }, { OrderNumber: 'A2' }], fetchedAt: 4000 }));
+  check("a changed row's stale detail is dropped in the other tab too", tabB.details.has('Order:A1'), false);
+
+  tabB.drawn.length = 0;
+  writeFrom(tabA, [tabB], a => a.clearCachedSection('myorders'));
+  check('a clear in one tab does not blank the other', tabB.drawn, []);
+
+  writeFrom(tabA, [tabB], a => a.setCachedSection('subrentals', { groups: ['g1'], fetchedAt: 5000 }));
+  writeFrom(tabA, [tabB], a => a.setCachedSection('shortages', { groups: ['s1'], fetchedAt: 5000 }));
+  writeFrom(tabA, [tabB], a => a.setCachedSection('today', { data: { d: 1 }, day: '2000-01-01', fetchedAt: 5000 }));
+  check('sub rentals and shortages redraw; an old day\'s Today does not',
+        tabB.drawn.map(d => d[0]), ['subrentals', 'shortages']);
+
+  tabB.drawn.length = 0;
+  writeFrom(tabA, [tabB], a => a.setCachedPreps({ groups: [{ date: new Date(2026, 0, 2), rows: [] }], rwData: new Map([['k', 1]]), fetchedAt: 6000 }));
+  check('Preps redraws in the other tab', tabB.drawn, [['preps', 1]]);
+  check('with its Map and dates restored', [tabB.getCachedPreps().rwData.get('k'), tabB.getCachedPreps().groups[0].date instanceof Date], [1, true]);
+
+  // localStorage full: falls back to this tab only, and removes the shared copy.
+  const fullLocal = storageProxy({ 'rq-cache-section-myorders': JSON.stringify({ items: [], fetchedAt: 1 }) });
+  const tabFull = new Function('localStorage', 'sessionStorage',
+    "const SECTION_SS_PREFIX = 'rq-cache-section-'; const agentSectionCache = new Map();" +
+    ['readSharedCache', 'writeSharedCache', 'removeSharedCache', 'getCachedSection', 'setCachedSection']
+      .map(n => extractFn('js/rq_dashboard.js', n)).join('') + '; return { getCachedSection, setCachedSection };')(
+    new Proxy(fullLocal, { get: (t, p) => p === 'setItem' ? () => { throw new Error('QuotaExceededError'); } : t[p] }),
+    storageProxy());
+  tabFull.setCachedSection('myorders', { items: [{ OrderNumber: 'Z' }], fetchedAt: 9 });
+  check('when localStorage is full the stale shared copy is removed', fullLocal.getItem('rq-cache-section-myorders'), null);
+  const tabFull2 = new Function('localStorage', 'sessionStorage',
+    "const SECTION_SS_PREFIX = 'rq-cache-section-'; const agentSectionCache = new Map();" +
+    ['readSharedCache', 'getCachedSection'].map(n => extractFn('js/rq_dashboard.js', n)).join('') +
+    '; return { getCachedSection };')(storageProxy({ 'rq-cache-section-x': JSON.stringify({ v: 'old', fetchedAt: 1 }) }),
+    storageProxy({ 'rq-cache-section-x': JSON.stringify({ v: 'new', fetchedAt: 2 }) }));
+  check('and reads take whichever copy is newer', tabFull2.getCachedSection('x').v, 'new');
+
+  check('other tabs are listened to', /window\.addEventListener\('storage', onSharedCacheChange\);/.test(dashSrc15), true);
+  check('the card cache no longer lives in sessionStorage alone',
+        /sessionStorage\.setItem\(SECTION_SS_PREFIX/.test(dashSrc15), false);
 
   // -- Hover cards -------------------------------------------------------------
   // The real hover code and attachExpandButton, against a fake DOM and a short delay.
