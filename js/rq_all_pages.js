@@ -64,6 +64,7 @@
             let tables = form_tab.querySelectorAll('[data-control="FwBrowse"]');
             for (const table of tables) {
                 apply_table_click_overrides(table);
+                attachZeroQtyFilter(table);
             }
         }
         else {
@@ -73,6 +74,7 @@
                 let tables = tabpage.querySelectorAll('[data-control="FwBrowse"]');
                 for (const table of tables) {
                     apply_table_click_overrides(table);
+                    attachZeroQtyFilter(table);
                 }
             });
             // The first active tab doesn't get tabGridsLoaded until you move away and back to it,
@@ -80,6 +82,89 @@
             // as an easy way to trigger on_class_added for the tables on the first tab.
             sub_tabs.querySelector('.tab.active').classList.add('tabGridsLoaded');
         }
+    }
+
+    // ── "Hide 0 qty" on order and quote item grids ──────────────────────
+    // A toolbar toggle that hides item lines whose Qty (QuantityOrdered) is 0.
+    // The choice is remembered and applies to every order/quote item grid. Rows
+    // are only marked with a class; hiding is one class on the grid, so toggling
+    // never touches the rows, and RentalWorks' own data is left alone.
+    const ZERO_QTY_KEY = 'rq-hide-zero-qty';
+    const ZERO_QTY_FORMS = '[data-controller="OrderController"], [data-controller="QuoteController"]';
+
+    function hideZeroQtyOn() {
+        try { return localStorage.getItem(ZERO_QTY_KEY) === '1'; } catch { return false; }
+    }
+
+    // Marks the rows whose quantity is exactly 0 and returns how many. Blank
+    // quantities (headers, notes) and a row being edited are never marked.
+    function markZeroQtyRows(grid) {
+        let count = 0;
+        for (const tr of grid.querySelectorAll('tbody > tr')) {
+            const cell = tr.querySelector('.field[data-browsedatafield="QuantityOrdered"]');
+            const text = cell?.textContent.trim() ?? '';
+            const zero = text !== '' && !cell.querySelector('input') && Number(text.replace(/,/g, '')) === 0;
+            tr.classList.toggle('rq-zero-qty', zero);
+            if (zero) count++;
+        }
+        return count;
+    }
+
+    function attachZeroQtyFilter(grid) {
+        if (grid.dataset.name !== 'OrderItemGrid' || grid.dataset.rqZeroQty) return;
+        if (!grid.closest(ZERO_QTY_FORMS)) return;
+        const toolbar = grid.querySelector('.gridmenu .buttonbar');
+        if (!toolbar) return;
+        grid.dataset.rqZeroQty = '1';
+
+        if (!document.getElementById('rq-zero-qty-style')) {
+            const style = document.createElement('style');
+            style.id = 'rq-zero-qty-style';
+            style.textContent = '.rq-hide-zero-qty tbody > tr.rq-zero-qty { display: none !important; }';
+            document.head.appendChild(style);
+        }
+
+        const btn = document.createElement('div');
+        btn.className = 'btn rquirks';
+        btn.dataset.type = 'hideZeroQty';
+        btn.innerHTML = '<i class="material-icons"></i><span style="font-size: 11px; margin-left: 2px;"></span>';
+        const icon = btn.firstChild, countEl = btn.lastChild;
+        toolbar.insertBefore(btn, toolbar.firstChild);
+
+        let count = 0;
+        // Text is only written when it changes: the button sits inside the grid,
+        // so each write is itself a mutation the observer below sees.
+        const setText = (node, value) => { if (node.textContent !== value) node.textContent = value; };
+        const render = () => {
+            const on = hideZeroQtyOn();
+            grid.classList.toggle('rq-hide-zero-qty', on);
+            setText(icon, on ? 'filter_alt' : 'filter_alt_off');
+            setText(countEl, on && count ? String(count) : '');
+            btn.style.color = on ? '#4a9a5a' : '';
+            const title = on
+                ? `Hiding ${count} line${count === 1 ? '' : 's'} with 0 quantity - click to show them`
+                : `Click to hide lines with 0 quantity (${count} here)`;
+            if (btn.title !== title) btn.title = title;
+        };
+        const refresh = () => { count = markZeroQtyRows(grid); render(); };
+
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            try { localStorage.setItem(ZERO_QTY_KEY, hideZeroQtyOn() ? '0' : '1'); } catch {}
+            // Every open order/quote follows the same setting.
+            document.querySelectorAll('[data-rq-zero-qty]').forEach(g => g.rqZeroQtyRender?.());
+        });
+        grid.rqZeroQtyRender = render;
+
+        // Rows redraw after edits, saves and refreshes. Batched to one pass per
+        // frame; a pass over a few hundred rows takes well under a millisecond.
+        let queued = false;
+        new MutationObserver((mutations) => {
+            if (queued || mutations.every(m => btn.contains(m.target))) return;
+            queued = true;
+            requestAnimationFrame(() => { queued = false; if (grid.isConnected) refresh(); });
+        }).observe(grid, { childList: true, subtree: true });
+        refresh();
     }
 
     let apply_table_click_overrides = (() => {

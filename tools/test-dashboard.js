@@ -1489,6 +1489,83 @@ const NOW = new Date(2026, 2, 5, 13, 30).getTime(); // crosses a month boundary 
   check('and rebinds when RentalWorks replaces the bar', /RQ\.onTabBar\(tabBar => \{\s*tabBarObserver\?\.disconnect\(\);/.test(qnSrc), true);
   check('a loading form no longer blocks the whole save', /const anyLoading/.test(qnSrc), false);
 
+  // -- "Hide 0 qty" on order item grids ------------------------------------------
+  console.log('hide 0 qty:');
+  const cls = () => { const s = new Set(); return { s, add: (c) => s.add(c), remove: (c) => s.delete(c), contains: (c) => s.has(c),
+    toggle: (c, on) => { (on ?? !s.has(c)) ? s.add(c) : s.delete(c); return s.has(c); } }; };
+  const mkQtyRow = (qty, editing = false) => {
+    const cell = qty === null ? null : { textContent: editing ? '' : qty, querySelector: (s) => s === 'input' && editing ? {} : null };
+    return { classList: cls(), querySelector: (s) => s === '.field[data-browsedatafield="QuantityOrdered"]' ? cell : null };
+  };
+  const zqStore = storageProxy();
+  let zqObserverCb = null;
+  const zqDoc = { head: { appendChild() {} }, getElementById: () => null, grids: [],
+    createElement: (tag) => {
+      const n = { tag, dataset: {}, style: {}, title: '', handlers: {}, textContent: '',
+        addEventListener: (t, f) => { n.handlers[t] = f; }, contains: (x) => x === n || x === n.firstChild || x === n.lastChild };
+      Object.defineProperty(n, 'innerHTML', { set() { n.firstChild = { textContent: '' }; n.lastChild = { textContent: '' }; } });
+      return n;
+    },
+    querySelectorAll: () => zqDoc.grids };
+  const ZQ = new Function('localStorage', 'document', 'MutationObserver', 'requestAnimationFrame',
+    "const ZERO_QTY_KEY = 'rq-hide-zero-qty';" +
+    "const ZERO_QTY_FORMS = '[data-controller=\"OrderController\"], [data-controller=\"QuoteController\"]';" +
+    ['hideZeroQtyOn', 'markZeroQtyRows', 'attachZeroQtyFilter'].map(n => extractFn('js/rq_all_pages.js', n)).join('\n') +
+    '; return { markZeroQtyRows, attachZeroQtyFilter };')(
+    zqStore, zqDoc,
+    function (cb) { zqObserverCb = cb; this.observe = () => {}; }, (f) => f());
+  const mkGrid = (rows, { name = 'OrderItemGrid', form = 'OrderController' } = {}) => {
+    const toolbar = { kids: [], firstChild: null, insertBefore(n) { toolbar.kids.unshift(n); } };
+    const g = { dataset: { name }, classList: cls(), isConnected: true, rows,
+      closest: (s) => s.includes(`"${form}"`) ? {} : null,
+      querySelector: (s) => s === '.gridmenu .buttonbar' ? toolbar : null,
+      querySelectorAll: (s) => s === 'tbody > tr' ? g.rows : [] , toolbar };
+    return g;
+  };
+
+  const zrows = [mkQtyRow('2'), mkQtyRow('0'), mkQtyRow(''), mkQtyRow(null), mkQtyRow('0', true), mkQtyRow('1,000'), mkQtyRow('0.00'), mkQtyRow('0.5')];
+  const zgrid = mkGrid(zrows);
+  check('counts only lines whose quantity is exactly 0', ZQ.markZeroQtyRows(zgrid), 2);
+  check('blank, missing, editing and non-zero quantities are never marked',
+        zrows.map(r => r.classList.contains('rq-zero-qty')), [false, true, false, false, false, false, true, false]);
+
+  ZQ.attachZeroQtyFilter(zgrid);
+  zqDoc.grids = [zgrid];
+  const zbtn = zgrid.toolbar.kids[0];
+  check('a toggle is added to the order item grid toolbar', zbtn?.dataset.type, 'hideZeroQty');
+  check('off by default: nothing hidden', zgrid.classList.contains('rq-hide-zero-qty'), false);
+  check('and it says how many it would hide', zbtn.title, 'Click to hide lines with 0 quantity (2 here)');
+  zbtn.handlers.click({ stopPropagation() {} });
+  check('clicking hides the 0-qty lines', zgrid.classList.contains('rq-hide-zero-qty'), true);
+  check('and shows the count', zbtn.lastChild.textContent, '2');
+  check('the choice is remembered', zqStore.getItem('rq-hide-zero-qty'), '1');
+  zgrid.rows = [mkQtyRow('3'), mkQtyRow('0')];
+  zqObserverCb([{ target: {} }]);
+  check('redrawn rows are re-marked', [zgrid.rows[1].classList.contains('rq-zero-qty'), zbtn.lastChild.textContent], [true, '1']);
+  const titleBefore = zbtn.title;
+  zgrid.rows = [mkQtyRow('0'), mkQtyRow('0'), mkQtyRow('0')]; // a pass now would change the title
+  zqObserverCb([{ target: zbtn.lastChild }]);
+  check('its own count updates do not trigger another pass', zbtn.title, titleBefore);
+
+  const zgrid2 = mkGrid([mkQtyRow('0')]);
+  ZQ.attachZeroQtyFilter(zgrid2);
+  check('a newly opened order starts with the remembered setting', zgrid2.classList.contains('rq-hide-zero-qty'), true);
+  ZQ.attachZeroQtyFilter(zgrid2);
+  check('attaching twice adds one button', zgrid2.toolbar.kids.length, 1);
+  zqDoc.grids = [zgrid, zgrid2];
+  zbtn.handlers.click({ stopPropagation() {} });
+  check('turning it off shows the lines on every open order',
+        [zgrid.classList.contains('rq-hide-zero-qty'), zgrid2.classList.contains('rq-hide-zero-qty')], [false, false]);
+
+  const poGrid = mkGrid([mkQtyRow('0')], { form: 'PurchaseOrderController' });
+  ZQ.attachZeroQtyFilter(poGrid);
+  const kitGrid = mkGrid([mkQtyRow('0')], { name: 'InventoryKitGrid' });
+  ZQ.attachZeroQtyFilter(kitGrid);
+  check('other forms and grids are left alone', [poGrid.toolbar.kids.length, kitGrid.toolbar.kids.length], [0, 0]);
+  const allPagesSrc = fs.readFileSync('js/rq_all_pages.js', 'utf8');
+  check('it is attached wherever form grids get set up',
+        (allPagesSrc.match(/apply_table_click_overrides\(table\);\s*attachZeroQtyFilter\(table\);/g) || []).length, 2);
+
   // -- Hover cards -------------------------------------------------------------
   // The real hover code and attachExpandButton, against a fake DOM and a short delay.
   console.log('hover cards:');
